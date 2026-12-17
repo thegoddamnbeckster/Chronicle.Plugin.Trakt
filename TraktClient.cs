@@ -46,6 +46,7 @@ internal sealed class TraktClient : IDisposable
     private string? _accessToken;
     private string? _refreshToken;
     private long    _tokenExpiresAt;   // Unix seconds
+    private readonly SemaphoreSlim _refreshGate = new(1, 1);
 
     // ── Construction ─────────────────────────────────────────────────────────
 
@@ -195,9 +196,19 @@ internal sealed class TraktClient : IDisposable
             throw new InvalidOperationException(
                 "Trakt plugin is not authenticated. Complete the device authorization flow first.");
 
-        // Proactively refresh within 24 h of expiry.
+        // Proactively refresh within 24 h of expiry. One refresh at a time: a sync asks for its four lists at once, and each
+        // refreshing with the same single-use refresh token left all but one with a token Trakt had already replaced.
         if (DateTimeOffset.UtcNow.ToUnixTimeSeconds() > _tokenExpiresAt - 86_400)
-            await TryRefreshAsync(ct);
+        {
+            await _refreshGate.WaitAsync(ct);
+            try
+            {
+                // Another caller may have renewed it while this one waited.
+                if (DateTimeOffset.UtcNow.ToUnixTimeSeconds() > _tokenExpiresAt - 86_400)
+                    await TryRefreshAsync(ct);
+            }
+            finally { _refreshGate.Release(); }
+        }
 
         if (!IsAuthenticated)
             throw new InvalidOperationException(
@@ -250,7 +261,7 @@ internal sealed class TraktClient : IDisposable
                     {
                         _log.Warning("Trakt: giving up on history page {Page} after {Count} consecutive 429s",
                             page, retriesForCurrentPage - 1);
-                        break;
+                        throw PartialList(response);
                     }
                     var wait = response.Headers.RetryAfter?.Delta ?? TimeSpan.FromSeconds(30);
                     _log.Warning("Trakt rate-limited on history (page {Page}, attempt {Attempt}/{Max}); waiting {Seconds}s",
@@ -261,7 +272,7 @@ internal sealed class TraktClient : IDisposable
                 }
                 _log.Warning("Trakt GetWatchHistory failed: {Status} (page {Page})",
                     (int)response.StatusCode, page);
-                break;
+                throw PartialList(response);
             }
 
             retriesForCurrentPage = 0;
@@ -310,7 +321,7 @@ internal sealed class TraktClient : IDisposable
                     {
                         _log.Warning("Trakt: giving up on ratings page {Page} after {Count} consecutive 429s",
                             page, retriesForCurrentPage - 1);
-                        break;
+                        throw PartialList(response);
                     }
                     var wait = response.Headers.RetryAfter?.Delta ?? TimeSpan.FromSeconds(30);
                     _log.Warning("Trakt rate-limited on ratings (page {Page}, attempt {Attempt}/{Max}); waiting {Seconds}s",
@@ -321,7 +332,7 @@ internal sealed class TraktClient : IDisposable
                 }
                 _log.Warning("Trakt GetRatings failed: {Status} (page {Page})",
                     (int)response.StatusCode, page);
-                break;
+                throw PartialList(response);
             }
 
             retriesForCurrentPage = 0;
@@ -367,7 +378,7 @@ internal sealed class TraktClient : IDisposable
                     {
                         _log.Warning("Trakt: giving up on watchlist page {Page} after {Count} consecutive 429s",
                             page, retriesForCurrentPage - 1);
-                        break;
+                        throw PartialList(response);
                     }
                     var wait = response.Headers.RetryAfter?.Delta ?? TimeSpan.FromSeconds(30);
                     _log.Warning("Trakt rate-limited on watchlist (page {Page}, attempt {Attempt}/{Max}); waiting {Seconds}s",
@@ -378,7 +389,7 @@ internal sealed class TraktClient : IDisposable
                 }
                 _log.Warning("Trakt GetWatchlist failed: {Status} (page {Page})",
                     (int)response.StatusCode, page);
-                break;
+                throw PartialList(response);
             }
 
             retriesForCurrentPage = 0;
@@ -441,7 +452,7 @@ internal sealed class TraktClient : IDisposable
                     {
                         _log.Warning("Trakt: giving up on playback/{Type} page {Page} after {Count} consecutive 429s",
                             type, page, retriesForCurrentPage - 1);
-                        break;
+                        throw PartialList(response);
                     }
                     var wait = response.Headers.RetryAfter?.Delta ?? TimeSpan.FromSeconds(30);
                     _log.Warning("Trakt rate-limited on playback/{Type} (page {Page}, attempt {Attempt}/{Max}); waiting {Seconds}s",
@@ -452,7 +463,7 @@ internal sealed class TraktClient : IDisposable
                 }
                 _log.Warning("Trakt GetPlaybackProgress failed: {Status} (type={Type}, page {Page})",
                     (int)response.StatusCode, type, page);
-                break;
+                throw PartialList(response);
             }
 
             retriesForCurrentPage = 0;
@@ -470,6 +481,21 @@ internal sealed class TraktClient : IDisposable
         while (page <= pageCount);
 
         return all;
+    }
+
+    /// <summary>
+    /// A page that could not be fetched fails the whole list. Returning the pages read so far looked like the complete list: the
+    /// sync then recorded itself as done, and every later sync asked only for newer history, so the missing pages were never read.
+    /// A rate limit carries how long Trakt asked to wait, so the scheduler pauses rather than counting it a failure.
+    /// </summary>
+    private static HttpRequestException PartialList(HttpResponseMessage response)
+    {
+        var ex = new HttpRequestException(
+            $"Trakt stopped answering partway through a list (HTTP {(int)response.StatusCode}); nothing was recorded as synced.",
+            null, response.StatusCode);
+        if ((int)response.StatusCode == 429)
+            ex.Data["RetryAfter"] = response.Headers.RetryAfter?.Delta ?? TimeSpan.FromSeconds(30);
+        return ex;
     }
 
     private static int ReadPageCount(HttpResponseMessage response)
